@@ -1,7 +1,7 @@
-"""Tests: codex-review pins the review model and reasoning effort (gpt-6.1-terra, max).
+"""Tests: codex-review pins the review model and reasoning effort (gpt-6.3-astra, max).
 
 Contract of `codex-review` (extensionless script, loaded as a module):
-- constants `REVIEW_MODEL == "gpt-6.1-terra"`, `REVIEW_EFFORT == "max"`;
+- constants `REVIEW_MODEL == "gpt-6.3-astra"`, `REVIEW_EFFORT == "max"`;
 - watchdog `TIMEOUT` defaults to 2400 s (max-effort reviews took up to 1326 s on small commits), the
   `CODEX_REVIEW_TIMEOUT` environment variable overrides it;
 - `model_args(env=None) -> list[str]` = ["-c", 'model="<m>"', "-c", 'review_model="<m>"', "-c",
@@ -33,7 +33,7 @@ def load():
 
 def test_pinned_constants():
     m = load()
-    assert m.REVIEW_MODEL == "gpt-6.1-terra" and m.REVIEW_EFFORT == "max"
+    assert m.REVIEW_MODEL == "gpt-6.3-astra" and m.REVIEW_EFFORT == "max"
 
 
 def test_timeout_default_and_env_override(monkeypatch):
@@ -46,7 +46,7 @@ def test_timeout_default_and_env_override(monkeypatch):
 def test_model_args_default_and_env_override():
     m = load()
     # `codex review` reads `review_model` before `model`, so both are set
-    assert m.model_args({}) == ["-c", 'model="gpt-6.1-terra"', "-c", 'review_model="gpt-6.1-terra"',
+    assert m.model_args({}) == ["-c", 'model="gpt-6.3-astra"', "-c", 'review_model="gpt-6.3-astra"',
                                 "-c", 'model_reasoning_effort="max"']
     assert m.model_args({"CODEX_REVIEW_MODEL": "gpt-6.1-sol", "CODEX_REVIEW_EFFORT": "high"}) == \
         ["-c", 'model="gpt-6.1-sol"', "-c", 'review_model="gpt-6.1-sol"', "-c", 'model_reasoning_effort="high"']
@@ -110,7 +110,7 @@ def test_main_runs_build_cmd_and_announces_the_model(monkeypatch, capsys, tmp_pa
     except SystemExit as e:
         assert e.code in (0, None)
     assert FakeProc.cmd == m.build_cmd("commit", commit="abc1234", env={}, mcp_args=m.MCP_BASE_ARGS)
-    assert "Model: gpt-6.1-terra / max" in capsys.readouterr().out
+    assert "Model: gpt-6.3-astra / max" in capsys.readouterr().out
 
 
 # --- failure reporting ---
