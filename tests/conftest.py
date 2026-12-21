@@ -118,6 +118,12 @@ class McpList:
 
 
 @pytest.fixture(autouse=True)
+def isolate_budget_log(monkeypatch, tmp_path):
+    """Keep tests from reading or mutating the user's real review budget ledger."""
+    monkeypatch.setenv("CODEX_REVIEW_BUDGET_LOG", str(tmp_path / "budget-runs.jsonl"))
+
+
+@pytest.fixture(autouse=True)
 def mcp_list(monkeypatch):
     fake = McpList()
     real_run = subprocess.run
