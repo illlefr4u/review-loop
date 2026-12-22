@@ -15,12 +15,14 @@ Usage:
                                     # (HEAD-drift-safe in shared/multi-session repos;
                                     #  worktree is created and cleaned up automatically)
 
-Budget circuit breaker: each shared git repository (keyed by git-common-dir, so
-new worktrees share the same counter) is capped at 5 review runs per rolling 12h
-window (tracked in ~/.local/state/codex-review/runs.jsonl; override path with
-CODEX_REVIEW_BUDGET_LOG). Exceeding the cap exits with code 2 before starting Codex.
-Only with explicit approval from the repository owner, `--grant-extra N --reason ...`
-adds a bounded batch (1..5) for the same rolling window.
+Budget circuit breaker: each branch/task is capped at 5 review runs per rolling 12h
+window, with a shared emergency cap of 25 runs per rolling 12h across the whole
+repository (keyed by git-common-dir, so linked worktrees share the repo counter and
+detached worktrees share one detached counter; tracked in
+~/.local/state/codex-review/runs.jsonl; override path with CODEX_REVIEW_BUDGET_LOG).
+Exceeding either cap exits with code 2 before starting Codex. Only with explicit
+approval from the repository owner, `--grant-extra N --reason ...` adds a bounded
+batch (1..5) for the current branch and repository in the same rolling window.
 
 Runtime: internal watchdog TIMEOUT=2400s (override: CODEX_REVIEW_TIMEOUT env, seconds;
 raise it for large diffs). Callers (Claude Code Bash tool) must NOT set a
@@ -56,9 +58,11 @@ from pathlib import Path
 
 OUTPUT_FILE = "/tmp/codex-review.txt"
 DEFAULT_BUDGET_LOG = "~/.local/state/codex-review/runs.jsonl"
-BUDGET_MAX_RUNS = 5
+BUDGET_BRANCH_MAX_RUNS = 5
+BUDGET_BRANCH_WARN_AT = 4
+BUDGET_REPO_MAX_RUNS = 25
+BUDGET_REPO_WARN_AT = 20
 BUDGET_WINDOW_HOURS = 12
-BUDGET_WARN_AT = 4
 BUDGET_MAX_GRANT = 5
 # The review runs explicitly on this model and reasoning effort, regardless of the interactive Codex config.
 # Override per run with CODEX_REVIEW_MODEL / CODEX_REVIEW_EFFORT.
@@ -162,14 +166,23 @@ class ReviewBudgetError(Exception):
 
 
 class ReviewBudgetExceeded(Exception):
-    """The repository has exhausted its rolling review budget."""
+    """The branch or repository has exhausted its rolling review budget."""
 
-    def __init__(self, repo_label, used, limit, next_open):
-        super().__init__(f"Review budget exhausted for {repo_label} ({used}/{limit})")
+    def __init__(self, repo_label, branch_label, scope, used, limit, next_open, *,
+                 branch_used=0, branch_limit=BUDGET_BRANCH_MAX_RUNS,
+                 repo_used=0, repo_limit=BUDGET_REPO_MAX_RUNS):
+        target = f"{repo_label} [{branch_label}]" if scope == "branch" else repo_label
+        super().__init__(f"Review budget exhausted for {target} ({used}/{limit})")
         self.repo_label = repo_label
+        self.branch_label = branch_label
+        self.scope = scope
         self.used = used
         self.limit = limit
         self.next_open = next_open
+        self.branch_used = branch_used
+        self.branch_limit = branch_limit
+        self.repo_used = repo_used
+        self.repo_limit = repo_limit
 
 
 def budget_log_path(base_dir=None, env=None):
@@ -185,7 +198,12 @@ def budget_log_path(base_dir=None, env=None):
 
 
 def budget_scope_key(start_dir=None):
-    """Key a repository by its resolved git-common-dir so linked worktrees share one budget."""
+    """Return (repo_key, repo_label, branch_key, branch_label) for budget tracking.
+
+    repo_key is the resolved git-common-dir so all linked worktrees share the repo cap.
+    branch_key is `branch:<name>` for named branches and `detached` for detached HEAD
+    (so creating fresh detached worktrees cannot reset the per-branch cap).
+    """
     cwd = Path(start_dir) if start_dir is not None else Path.cwd()
     env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
     try:
@@ -201,11 +219,24 @@ def budget_scope_key(start_dir=None):
             raise ReviewBudgetError("Cannot determine repository scope for review budget: empty git-common-dir")
         resolved = (cwd / common).resolve()
         label = str(resolved.parent) if resolved.name == ".git" else str(resolved)
-        return str(resolved), label
+        try:
+            ref = subprocess.run(
+                ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+                cwd=str(cwd), capture_output=True, text=True, env=env,
+            )
+        except OSError as exc:
+            raise ReviewBudgetError(f"Cannot determine branch scope for review budget: {exc}") from exc
+        if ref.returncode == 0 and ref.stdout.strip():
+            name = ref.stdout.strip()
+            return str(resolved), label, f"branch:{name}", name
+        if ref.returncode == 1:
+            return str(resolved), label, "detached", "detached"
+        detail = (ref.stderr or "").strip() or f"git symbolic-ref exited with code {ref.returncode}"
+        raise ReviewBudgetError(f"Cannot determine branch scope for review budget: {detail}")
     stderr_text = (result.stderr or "").strip()
     if result.returncode == 128 and "not a git repository" in stderr_text.lower():
         resolved = cwd.resolve()
-        return str(resolved), str(resolved)
+        return str(resolved), str(resolved), "default", "default"
     detail = stderr_text or f"git rev-parse exited with code {result.returncode}"
     raise ReviewBudgetError(f"Cannot determine repository scope for review budget: {detail}")
 
@@ -224,12 +255,49 @@ def _parse_utc(value):
         return None
 
 
-def _summarize_budget(lines, repo_key, now):
-    """Count active runs and bounded owner grants for repo_key inside the rolling window.
+def _summarize_counter(entries, released_ids, base_limit, window, *, branch_key=None):
+    used = 0
+    extra = 0
+    expirations = {}
+    for entry, ts in entries:
+        if branch_key is not None and entry.get("branch_key") != branch_key:
+            continue
+        try:
+            exp = ts + window
+        except OverflowError:
+            continue
+        kind = entry.get("type")
+        if kind == "run":
+            run_id = entry.get("id")
+            if isinstance(run_id, str) and run_id in released_ids:
+                continue
+            used += 1
+            run_d, grant_d = expirations.get(exp, (0, 0))
+            expirations[exp] = (run_d + 1, grant_d)
+        elif kind == "grant":
+            amount = entry.get("extra")
+            if isinstance(amount, int) and not isinstance(amount, bool) and 1 <= amount <= BUDGET_MAX_GRANT:
+                extra += amount
+                run_d, grant_d = expirations.get(exp, (0, 0))
+                expirations[exp] = (run_d, grant_d + amount)
+    limit = base_limit + extra
+    next_open = None
+    if used >= limit:
+        rem_used, rem_limit = used, limit
+        for exp in sorted(expirations):
+            run_d, grant_d = expirations[exp]
+            rem_used -= run_d
+            rem_limit -= grant_d
+            if rem_used < rem_limit:
+                next_open = exp
+                break
+    return used, limit, next_open
 
-    Returns (used, limit, next_open), where next_open is the earliest UTC instant after now
-    at which used < limit once active runs and grants expire, or None if a slot is already
-    available or cannot open.
+
+def _summarize_budget(lines, repo_key, now, *, branch_key=None):
+    """Summarize rolling-window usage for both the current branch and the whole repository.
+
+    Returns a dict with `branch` and `repo` tuples of (used, limit, next_open).
     """
     window = timedelta(hours=BUDGET_WINDOW_HOURS)
     cutoff = now - window
@@ -253,65 +321,59 @@ def _summarize_budget(lines, repo_key, now):
             continue
         entries.append((entry, ts))
 
-    used = 0
-    extra = 0
-    expirations = {}
-    for entry, ts in entries:
-        try:
-            exp = ts + window
-        except OverflowError:
-            continue
-        kind = entry.get("type")
-        if kind == "run":
-            run_id = entry.get("id")
-            if isinstance(run_id, str) and run_id in released_ids:
-                continue
-            used += 1
-            run_d, grant_d = expirations.get(exp, (0, 0))
-            expirations[exp] = (run_d + 1, grant_d)
-        elif kind == "grant":
-            amount = entry.get("extra")
-            if isinstance(amount, int) and not isinstance(amount, bool) and 1 <= amount <= BUDGET_MAX_GRANT:
-                extra += amount
-                run_d, grant_d = expirations.get(exp, (0, 0))
-                expirations[exp] = (run_d, grant_d + amount)
-    limit = BUDGET_MAX_RUNS + extra
-    next_open = None
-    if used >= limit:
-        rem_used, rem_limit = used, limit
-        for exp in sorted(expirations):
-            run_d, grant_d = expirations[exp]
-            rem_used -= run_d
-            rem_limit -= grant_d
-            if rem_used < rem_limit:
-                next_open = exp
-                break
-    return used, limit, next_open
+    repo_stats = _summarize_counter(entries, released_ids, BUDGET_REPO_MAX_RUNS, window)
+    if branch_key is None:
+        return {"repo": repo_stats, "branch": (0, BUDGET_BRANCH_MAX_RUNS, None)}
+    branch_stats = _summarize_counter(entries, released_ids, BUDGET_BRANCH_MAX_RUNS, window, branch_key=branch_key)
+    return {"branch": branch_stats, "repo": repo_stats}
 
 
-def read_review_budget(path, repo_key, *, now=None):
+def _check_summary(summary, repo_label, branch_label):
+    b_used, b_limit, b_open = summary["branch"]
+    r_used, r_limit, r_open = summary["repo"]
+    b_full = b_used >= b_limit
+    r_full = r_used >= r_limit
+    if not b_full and not r_full:
+        return
+    if r_full and (not b_full or (r_open is not None and (b_open is None or r_open >= b_open))):
+        raise ReviewBudgetExceeded(
+            repo_label, branch_label, "repo", r_used, r_limit, r_open,
+            branch_used=b_used, branch_limit=b_limit, repo_used=r_used, repo_limit=r_limit,
+        )
+    effective_open = b_open
+    if r_full and r_open is not None and (effective_open is None or r_open > effective_open):
+        effective_open = r_open
+    raise ReviewBudgetExceeded(
+        repo_label, branch_label, "branch", b_used, b_limit, effective_open,
+        branch_used=b_used, branch_limit=b_limit, repo_used=r_used, repo_limit=r_limit,
+    )
+
+
+def read_review_budget(path, repo_key, branch_key=None, *, now=None):
     """Read current rolling-window usage without creating or mutating the ledger."""
     try:
         with Path(path).open("r", encoding="utf-8", errors="replace") as stream:
             fcntl.flock(stream.fileno(), fcntl.LOCK_SH)
             current_now = now or datetime.now(timezone.utc)
-            return _summarize_budget(stream, repo_key, current_now)
+            return _summarize_budget(stream, repo_key, current_now, branch_key=branch_key)
     except FileNotFoundError:
-        return 0, BUDGET_MAX_RUNS, None
+        return {
+            "branch": (0, BUDGET_BRANCH_MAX_RUNS, None),
+            "repo": (0, BUDGET_REPO_MAX_RUNS, None),
+        }
     except OSError as exc:
         raise ReviewBudgetError(f"Cannot read review budget log {path}: {exc}") from exc
 
 
-def check_review_budget(path, repo_key, repo_label, *, now=None):
-    """Fail fast if the repository has already exhausted its review budget."""
-    used, limit, next_open = read_review_budget(path, repo_key, now=now)
-    if used >= limit:
-        raise ReviewBudgetExceeded(repo_label, used, limit, next_open)
-    return used, limit
+def check_review_budget(path, repo_key, repo_label, branch_key, branch_label, *, now=None):
+    """Fail fast if either the branch or repository review budget is exhausted."""
+    summary = read_review_budget(path, repo_key, branch_key, now=now)
+    _check_summary(summary, repo_label, branch_label)
+    return summary
 
 
-def reserve_review_budget(path, repo_key, repo_label, mode, *, now=None):
-    """Atomically verify remaining budget and append one run slot under an exclusive lock."""
+def reserve_review_budget(path, repo_key, repo_label, branch_key, branch_label, mode, *, now=None):
+    """Atomically verify remaining branch + repo budget and append one run slot under an exclusive lock."""
     target = Path(path)
     run_id = uuid.uuid4().hex
     try:
@@ -321,14 +383,15 @@ def reserve_review_budget(path, repo_key, repo_label, mode, *, now=None):
             current_now = now or datetime.now(timezone.utc)
             stream.seek(0)
             content = stream.read()
-            used, limit, next_open = _summarize_budget(content.splitlines(), repo_key, current_now)
-            if used >= limit:
-                raise ReviewBudgetExceeded(repo_label, used, limit, next_open)
+            summary = _summarize_budget(content.splitlines(), repo_key, current_now, branch_key=branch_key)
+            _check_summary(summary, repo_label, branch_label)
             entry = {
                 "type": "run",
                 "id": run_id,
                 "repo_key": repo_key,
                 "repo": repo_label,
+                "branch_key": branch_key,
+                "branch": branch_label,
                 "mode": mode,
                 "at": current_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             }
@@ -336,7 +399,9 @@ def reserve_review_budget(path, repo_key, repo_label, mode, *, now=None):
             stream.seek(0, os.SEEK_END)
             stream.write(prefix + json.dumps(entry) + "\n")
             stream.flush()
-            return used + 1, limit, run_id
+            b_used, b_limit, _ = summary["branch"]
+            r_used, r_limit, _ = summary["repo"]
+            return (b_used + 1, b_limit), (r_used + 1, r_limit), run_id
     except ReviewBudgetExceeded:
         raise
     except OSError as exc:
@@ -369,8 +434,8 @@ def release_review_budget(path, repo_key, run_id, *, now=None):
         raise ReviewBudgetError(f"Cannot release review budget slot in {target}: {exc}") from exc
 
 
-def grant_review_budget(path, repo_key, repo_label, extra, reason, *, now=None):
-    """Append a bounded owner-approved extra batch to the rolling review budget."""
+def grant_review_budget(path, repo_key, repo_label, branch_key, branch_label, extra, reason, *, now=None):
+    """Append a bounded owner-approved extra batch for the current branch and repository."""
     if not isinstance(extra, int) or isinstance(extra, bool) or not (1 <= extra <= BUDGET_MAX_GRANT):
         raise ValueError(f"extra rounds must be an integer between 1 and {BUDGET_MAX_GRANT}")
     reason_text = reason.strip() if isinstance(reason, str) else ""
@@ -384,11 +449,13 @@ def grant_review_budget(path, repo_key, repo_label, extra, reason, *, now=None):
             current_now = now or datetime.now(timezone.utc)
             stream.seek(0)
             content = stream.read()
-            used, limit, _ = _summarize_budget(content.splitlines(), repo_key, current_now)
+            summary = _summarize_budget(content.splitlines(), repo_key, current_now, branch_key=branch_key)
             entry = {
                 "type": "grant",
                 "repo_key": repo_key,
                 "repo": repo_label,
+                "branch_key": branch_key,
+                "branch": branch_label,
                 "extra": extra,
                 "reason": reason_text,
                 "at": current_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -397,23 +464,33 @@ def grant_review_budget(path, repo_key, repo_label, extra, reason, *, now=None):
             stream.seek(0, os.SEEK_END)
             stream.write(prefix + json.dumps(entry) + "\n")
             stream.flush()
-            return used, limit + extra
+            b_used, b_limit, _ = summary["branch"]
+            r_used, r_limit, _ = summary["repo"]
+            return (b_used, b_limit + extra), (r_used, r_limit + extra)
     except OSError as exc:
         raise ReviewBudgetError(f"Cannot update review budget log {target}: {exc}") from exc
 
 
 def format_budget_exceeded(exc):
     """Format the circuit-breaker refusal message."""
-    lines = [
-        f"ERROR: Review budget exhausted for {exc.repo_label} "
-        f"({exc.used}/{exc.limit} runs in the last {BUDGET_WINDOW_HOURS}h).",
-    ]
+    if exc.scope == "branch":
+        head = (
+            f"ERROR: Review budget exhausted for branch {exc.branch_label!r} in {exc.repo_label} "
+            f"(branch {exc.branch_used}/{exc.branch_limit}, repo {exc.repo_used}/{exc.repo_limit} "
+            f"runs in the last {BUDGET_WINDOW_HOURS}h)."
+        )
+    else:
+        head = (
+            f"ERROR: Repository review budget exhausted for {exc.repo_label} "
+            f"(repo {exc.repo_used}/{exc.repo_limit}, branch {exc.branch_label!r} "
+            f"{exc.branch_used}/{exc.branch_limit} runs in the last {BUDGET_WINDOW_HOURS}h)."
+        )
+    lines = [head]
     if exc.next_open is not None:
         opens_at = exc.next_open.strftime("%Y-%m-%dT%H:%M:%SZ")
         lines.append(f"Next slot opens at {opens_at}.")
     lines.extend([
         "Stop the review loop. Cut scope, simplify the design, or escalate to the repository owner.",
-        "Creating another worktree does not reset this counter (it tracks the shared git repository).",
         "Only with explicit approval from the repository owner, grant a bounded batch:",
         '  codex-review --grant-extra 3 --reason "<owner approval>"',
     ])
@@ -780,14 +857,20 @@ def main():
             parser.error("--budget-status cannot be combined with review or grant flags")
         start_dir = Path.cwd()
         try:
-            repo_key, repo_label = budget_scope_key(start_dir)
-            used, limit, next_open = read_review_budget(budget_log_path(repo_label), repo_key)
+            repo_key, repo_label, branch_key, branch_label = budget_scope_key(start_dir)
+            summary = read_review_budget(budget_log_path(repo_label), repo_key, branch_key)
         except ReviewBudgetError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             sys.exit(2)
-        msg = f"Review budget for {repo_label}: {used}/{limit} runs in the last {BUDGET_WINDOW_HOURS}h"
-        if used >= limit and next_open is not None:
-            opens_at = next_open.strftime("%Y-%m-%dT%H:%M:%SZ")
+        b_used, b_limit, b_open = summary["branch"]
+        r_used, r_limit, r_open = summary["repo"]
+        msg = (
+            f"Review budget for {repo_label} [{branch_label}]: "
+            f"branch {b_used}/{b_limit}, repo {r_used}/{r_limit} runs in the last {BUDGET_WINDOW_HOURS}h"
+        )
+        opens = [ts for full, ts in ((b_used >= b_limit, b_open), (r_used >= r_limit, r_open)) if full and ts is not None]
+        if (b_used >= b_limit or r_used >= r_limit) and opens:
+            opens_at = max(opens).strftime("%Y-%m-%dT%H:%M:%SZ")
             msg += f" (exhausted; next slot opens at {opens_at})"
         print(msg)
         sys.exit(0)
@@ -801,16 +884,17 @@ def main():
             parser.error("--grant-extra requires a non-empty --reason")
         start_dir = Path.cwd()
         try:
-            repo_key, repo_label = budget_scope_key(start_dir)
-            used, new_limit = grant_review_budget(
-                budget_log_path(repo_label), repo_key, repo_label, args.grant_extra, args.reason
+            repo_key, repo_label, branch_key, branch_label = budget_scope_key(start_dir)
+            (b_used, b_limit), (r_used, r_limit) = grant_review_budget(
+                budget_log_path(repo_label), repo_key, repo_label, branch_key, branch_label,
+                args.grant_extra, args.reason,
             )
         except ReviewBudgetError as e:
             print(f"ERROR: {e}", file=sys.stderr)
             sys.exit(2)
         print(
-            f"Granted +{args.grant_extra} review rounds for {repo_label} "
-            f"({used}/{new_limit} used in the last {BUDGET_WINDOW_HOURS}h)."
+            f"Granted +{args.grant_extra} review rounds for {repo_label} [{branch_label}] "
+            f"(branch {b_used}/{b_limit}, repo {r_used}/{r_limit} used in the last {BUDGET_WINDOW_HOURS}h)."
         )
         sys.exit(0)
 
@@ -863,7 +947,7 @@ def main():
 def run_review(args, record):
     """Run the review, marking completion only after successful output consumption."""
     start_dir = Path.cwd()
-    repo_key, repo_label = budget_scope_key(start_dir)
+    repo_key, repo_label, branch_key, branch_label = budget_scope_key(start_dir)
     budget_path = budget_log_path(repo_label)
     if record is not None:
         verdict_path = Path(os.environ.get(
@@ -905,7 +989,7 @@ def run_review(args, record):
                 print(f"No unpushed commits vs {base}")
                 sys.exit(0)
 
-    check_review_budget(budget_path, repo_key, repo_label)
+    check_review_budget(budget_path, repo_key, repo_label, branch_key, branch_label)
 
     # --pin: create a detached worktree at SHA and run the whole review from inside it.
     # Cleanup is registered via atexit so every exit path (timeout, codex failure, Ctrl-C)
@@ -999,7 +1083,9 @@ def run_review(args, record):
     print(f"Model: {model} / {effort}", flush=True)
     mcp_args = mcp_off_args()
     cmd = build_cmd(mode, **target, mcp_args=mcp_args)
-    used, limit, run_id = reserve_review_budget(budget_path, repo_key, repo_label, mode)
+    (b_used, b_limit), (r_used, r_limit), run_id = reserve_review_budget(
+        budget_path, repo_key, repo_label, branch_key, branch_label, mode
+    )
     released = False
 
     def _refund_slot():
@@ -1016,10 +1102,14 @@ def run_review(args, record):
             )
 
     try:
-        print(f"Review budget: {used}/{limit} in the last {BUDGET_WINDOW_HOURS}h", flush=True)
-        if used >= BUDGET_WARN_AT:
+        print(
+            f"Review budget: branch {b_used}/{b_limit}, repo {r_used}/{r_limit} in the last {BUDGET_WINDOW_HOURS}h",
+            flush=True,
+        )
+        if b_used >= BUDGET_BRANCH_WARN_AT or r_used >= BUDGET_REPO_WARN_AT:
             print(
-                f"WARNING: High review count for {repo_label} ({used}/{limit} in {BUDGET_WINDOW_HOURS}h). "
+                f"WARNING: High review count for {repo_label} [{branch_label}] "
+                f"(branch {b_used}/{b_limit}, repo {r_used}/{r_limit} in {BUDGET_WINDOW_HOURS}h). "
                 "Stop and rethink scope or architecture instead of starting another loop.",
                 file=sys.stderr, flush=True,
             )
